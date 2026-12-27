@@ -54,7 +54,7 @@ fromUrl secure url =
                 Ok 0
 
             else
-                String.toInt number |> Result.fromMaybe ("a database of Redis is a number, and not " ++ number)
+                String.toInt number |> Result.fromMaybe ("after the host comes the number of a database, such as /0. " ++ encoded)
         case Url.query url of
             [] ->
                 Ok
@@ -66,5 +66,12 @@ fromUrl secure url =
                     , database = database
                     }
 
-            ( name, _ ) :: _ ->
-                Err ("the address has a setting that is not known here: " ++ name)
+            _ ->
+                Err ("the address has no settings after a `?`. " ++ encoded)
+
+
+{-| What is said of an address that is not right does not quote it, as a part of the password may be where it should not be.
+-}
+encoded : String
+encoded =
+    "In a password, / ? # and @ are written as %2F %3F %23 and %40"

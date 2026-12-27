@@ -29,9 +29,10 @@ addresses =
         [ is "redis://localhost" (Ok ( ( "localhost", 6379, False ), ( "", "" ), 0 ))
         , is "rediss://app:a%40b@db.example.com:7000/2" (Ok ( ( "db.example.com", 7000, True ), ( "app", "a@b" ), 2 ))
         , is "redis://:secret@[::1]/" (Ok ( ( "::1", 6379, False ), ( "", "secret" ), 0 ))
-        , is "redis://localhost/shop" (Err "a database of Redis is a number, and not shop")
+        , is "redis://localhost/shop" (Err "after the host comes the number of a database, such as /0. In a password, / ? # and @ are written as %2F %3F %23 and %40")
+        , is "redis://app:12/cret@localhost" (Err "after the host comes the number of a database, such as /0. In a password, / ? # and @ are written as %2F %3F %23 and %40")
         , is "http://localhost" (Err "an address of Redis begins with redis://, or with rediss:// for TLS")
-        , is "redis://localhost?db=1" (Err "the address has a setting that is not known here: db")
+        , is "redis://localhost?db=1" (Err "the address has no settings after a `?`. In a password, / ? # and @ are written as %2F %3F %23 and %40")
         ]
 
 

@@ -33,7 +33,8 @@ type Trouble
     | Told String
 
 
-{-| `asked` has the last question first, and `sent` the first batch first. `answered` counts what came, for `watch`. Once it is `over`, nobody answers.
+{-| `asked` has the last question first, and `sent` the first batch first. `answered` counts what came, and the
+parts of large questions that went out, for `watch`. Once it is `over`, nobody answers.
 -}
 type alias State =
     { asked : List Question, sent : List (List Question), answered : Int, over : Bool }
@@ -164,8 +165,32 @@ write line wire =
                             Just ( { state | asked = [], sent = List.push questions state.sent }, questions )
                 )
                 line
-        send wire (List.map .bytes batch)
+        sendAll line wire (Bytes.concat (List.map .bytes batch))
         write line wire
+
+
+{-| In parts, each of which shows that the connection works: a server takes in a large value before it answers.
+-}
+sendAll : Line -> Tcp.Connection -> Bytes -> Task Trouble ()
+sendAll line wire bytes =
+    if Bytes.width bytes <= part then
+        send wire [ bytes ]
+
+    else
+        do
+            send wire [ Bytes.slice 0 part bytes ]
+            progress line
+            sendAll line wire (Bytes.slice part (Bytes.width bytes) bytes)
+
+
+part : Int
+part =
+    65536
+
+
+progress : Line -> Task x ()
+progress =
+    Cell.update (\state -> ( { state | answered = state.answered + 1 }, () ))
 
 
 send : Tcp.Connection -> List Bytes -> Task Trouble ()
@@ -189,7 +214,7 @@ read line wire rest =
                 |> Stream.foldTask
                     (\piece reading ->
                         do
-                            Cell.update (\state -> ( { state | answered = state.answered + 1 }, () )) line
+                            progress line
                             answers line { reading | bytes = Bytes.append reading.bytes piece }
                     )
                     { bytes = rest, scan = Upto 0 0, next = [] }
@@ -269,57 +294,76 @@ watch line before =
 -- CONNECTIONS
 
 
+{-| There are 5 seconds to connect, for TLS and to log in.
+-}
 connected : Settings -> (Tcp.Connection -> Bytes -> Task Trouble a) -> Task Trouble a
 connected settings use =
-    if settings.secure then
-        Tls.connect { host = settings.host, port = settings.port } (Tls.errorToString >> NotOpen) (greeted settings use)
+    do
+        opened <- Cell.new False
+        let
+            late =
+                do
+                    Task.sleep (Duration.seconds 5)
+                    isOpen <- Cell.read opened
+                    if isOpen then
+                        Cell.wait (\_ -> Nothing) opened
 
-    else
-        Tcp.connect { host = settings.host, port = settings.port } (Net.errorToString >> NotOpen) (greeted settings use)
+                    else
+                        Task.fail (NotOpen "the server did not answer within 5 seconds")
+
+            greet =
+                greeted settings
+                    (\wire rest ->
+                        do
+                            Cell.update (\_ -> ( True, () )) opened
+                            use wire rest
+                    )
+        Task.race
+            (if settings.secure then
+                Tls.connect { host = settings.host, port = settings.port } (Tls.errorToString >> NotOpen) greet
+
+             else
+                Tcp.connect { host = settings.host, port = settings.port } (Net.errorToString >> NotOpen) greet
+            )
+            [ late ]
 
 
-{-| Logs in and chooses the database, for which there are 5 seconds.
+{-| Logs in and chooses the database.
 -}
 greeted : Settings -> (Tcp.Connection -> Bytes -> Task Trouble a) -> Tcp.Connection -> Task Trouble a
 greeted settings use wire =
     let
         login =
-            case settings.password () of
-                "" ->
+            case ( settings.user, settings.password () ) of
+                ( "", "" ) ->
                     []
 
-                password ->
-                    [ "auth"
-                    , if settings.user == "" then
-                        "default"
+                ( "", password ) ->
+                    [ "auth", "default", password ]
 
-                      else
-                        settings.user
-                    , password
-                    ]
+                ( user, password ) ->
+                    [ "auth", user, password ]
 
         commands =
             [ [ "hello", "3" ] ++ login, [ "select", String.fromInt settings.database ] ]
     in
     do
-        greeting <-
-            Task.timeout (Duration.seconds 5)
-                (do
+        ( bytes, rest ) <-
+            Task.mapError notOpen <|
+                do
                     send wire (List.map (List.map Bytes.fromString >> Reply.command) commands)
                     values wire (List.length commands) Bytes.empty
-                )
-                |> Task.mapError notOpen
-        case greeting of
-            Nothing ->
-                Task.fail (NotOpen "the server did not answer within 5 seconds")
+        case List.filterMap refusal (Reply.all bytes) of
+            why :: _ ->
+                -- What the server says of a command it does not know has the words after it, and there is the password.
+                if String.contains "unknown command" (String.toLower why) then
+                    Task.fail (NotOpen "it does not know `hello`: this needs Redis 6 or later")
 
-            Just ( bytes, rest ) ->
-                case List.filterMap refusal (Reply.all bytes) of
-                    why :: _ ->
-                        Task.fail (NotOpen why)
+                else
+                    Task.fail (NotOpen why)
 
-                    [] ->
-                        use wire rest
+            [] ->
+                use wire rest
 
 
 notOpen : Trouble -> Trouble

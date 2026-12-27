@@ -114,7 +114,7 @@ withDatabase (Config settings) failure use =
 -- ERRORS
 
 
-{-| - `Refused` is what the server said of a command, which did nothing. Its code is the first word, such as `WRONGTYPE`, `NOSCRIPT` or `OOM`.
+{-| - `Refused` is what the server said of a command, which did nothing, unless it is a script that had already changed something. Its code is the first word, such as `WRONGTYPE`, `NOSCRIPT` or `OOM`.
   - `Incomplete` is the same of one in a transaction, whose others took effect.
   - `Mismatch` is an answer or a value that is not what the type says. The command took effect.
   - `NotConnected` says that there is no connection, and why. Nothing was done.
@@ -288,7 +288,8 @@ read reply =
 A map is a `Dict` or a record, a list is a `List` or a tuple, and nothing is `Nothing`. Each word is one value for the server whatever is in it, so nobody can
 put a command into another one.
 
-One that makes the server wait can be cancelled, and then does nothing more:
+One that makes the server wait can be cancelled. What it takes in that very moment is lost with the answer: a job that must not get lost is taken with
+`blmove`, which puts it into another list.
 
     next : Database -> Task Redis.Error (Maybe ( String, String ))
     next =
