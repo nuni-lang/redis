@@ -1,11 +1,18 @@
-module PartsTest exposing (addresses, answers)
+module PartsTest exposing (addresses, answers, breaking)
 
 import Bytes
 import Dict
+import Duration
 import Expect
+import Net
+import Redis
 import Redis.Reply as Reply exposing (Reply(..), Scan(..))
 import Redis.Settings as Settings
-import Test exposing (Test, describe, test)
+import Sink
+import Stream
+import Task exposing (Task)
+import Tcp
+import Test exposing (Test, describe, task, test)
 
 
 addresses : Test
@@ -90,10 +97,49 @@ answers =
         , test "a value is its text, or JSON" <|
             \_ ->
                 [ Reply.encode "a b", Reply.encode 5, Reply.encode True, Reply.encode [ 1, 2 ], Reply.encode { a = Just "x" }, Reply.encode (Bytes.fromList [ 255 ]) ]
-                    |> Expect.equal [ bytes "a b", bytes "5", bytes "1", bytes "[1,2]", bytes "{\"a\":\"x\"}", Bytes.fromList [ 255 ] ]
+                    |> Expect.equal (List.map Just [ bytes "a b", bytes "5", bytes "1", bytes "[1,2]", bytes "{\"a\":\"x\"}", Bytes.fromList [ 255 ] ])
+        , test "Nothing is no value" <|
+            \_ -> Reply.encode nothing |> Expect.equal Nothing
         ]
 
 
 nothing : Maybe Int
 nothing =
     Nothing
+
+
+{-| A server that closes each connection at the third thing it is sent: after the greeting and one answer.
+-}
+breaking : Test
+breaking =
+    task "a connection that breaks" <|
+        do
+            config <- Redis.config "redis://127.0.0.1:56371" |> Task.fromResult
+            Task.race
+                (do
+                    Task.sleep (Duration.milliseconds 50)
+                    Redis.withDatabase config Redis.errorToString <|
+                        \database ->
+                            do
+                                lost <- Task.attempt (Redis.execute [ "echo", "a" ] database)
+                                after <- Task.attempt (Redis.command [ "echo", "b" ] database)
+                                Task.succeed (Expect.equal ( Err (Redis.Lost "the server closed the connection"), Ok "PONG" ) ( lost, after ))
+                )
+                [ Tcp.listen (Tcp.config { host = "127.0.0.1", port = 56371 }) short
+                    |> Task.mapError Net.errorToString
+                    |> Task.andThen (\_ -> Task.fail "the server ended")
+                ]
+
+
+short : Tcp.Connection -> Task Never ()
+short connection =
+    let
+        answer n =
+            Sink.write (Bytes.fromString (if n == 0 then "+OK\u{000D}\n+OK\u{000D}\n" else "+PONG\u{000D}\n")) (Tcp.output connection)
+    in
+    Tcp.input connection
+        |> Stream.take 2
+        |> Stream.foldTask (\_ n -> answer n |> Task.map (\_ -> n + 1)) 0
+        |> Task.andThen (\_ -> Tcp.input connection |> Stream.first)
+        |> Task.attempt
+        |> Task.map (\_ -> ())

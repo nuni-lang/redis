@@ -17,7 +17,7 @@ import Task exposing (Task)
 
 
 type alias User =
-    { name : String, visits : Int }
+    { name : String, languages : List String }
 
 
 main : Task String ()
@@ -34,13 +34,20 @@ main =
 visit : Database -> Task Redis.Error ()
 visit database =
     do
-        user <- Redis.get "user:1" database |> Task.map (Maybe.withDefault { name = "Ada", visits = 0 })
-        Redis.setFor (Duration.hours 1) "user:1" { user | visits = user.visits + 1 } database
-        Console.print (user.name ++ " was here " ++ String.fromInt user.visits ++ " times")
+        Redis.setFor (Duration.hours 1) "user:1" { name = "Ada", languages = [ "nuni" ] } database
+        user <- Redis.get "user:1" database
+        visits <- Redis.increment 1 "visits:1" database
+        Console.print (nameOf user ++ " was here " ++ String.fromInt visits ++ " times")
+
+
+nameOf : Maybe User -> String
+nameOf user =
+    user |> Maybe.map .name |> Maybe.withDefault "nobody"
 ```
 
 - **A value is any type.** Texts, numbers and `Bytes` are themselves, and lists and records are JSON.
-- **`Redis.command`** runs any command there is, and reads its answer as the type that you expect.
+- **`Redis.command`** runs any command, and reads its answer as the type that you expect. One that waits, such as `blpop`, does not hold up others, and can
+  be cancelled.
 - **`Redis.transaction`** runs several with nothing in between.
 - **`Redis.listen`** is a stream of what is sent to a channel, and `Redis.publish` sends.
 - **All tasks share one connection**, and do not wait for each other's answers. If it breaks, the next command makes another.

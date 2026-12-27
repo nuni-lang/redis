@@ -290,21 +290,25 @@ realOf line =
 -- AS A TYPE
 
 
-{-| Text, numbers and bytes are themselves, and all else is JSON.
+{-| Text, numbers and bytes are themselves, and all else is JSON. `Nothing` has no text that could not be a value too.
 -}
-encode : Encode a => a -> Bytes
+encode : Encode a => a -> Maybe Bytes
 encode a =
     case Codec.encode a Empty of
         Single bytes ->
-            bytes
+            Just bytes
+
+        Null ->
+            Nothing
 
         _ ->
-            Bytes.fromString (Json.encode a)
+            Just (Bytes.fromString (Json.encode a))
 
 
 type Plain
     = Empty
     | Single Bytes
+    | Null
     | More
 
 
@@ -324,8 +328,13 @@ bytes_ bytes before =
 
 
 instance Writer Plain where
-    writeNull _ =
-        More
+    writeNull before =
+        case before of
+            Empty ->
+                Null
+
+            _ ->
+                More
 
     writeBool b =
         text_

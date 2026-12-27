@@ -41,6 +41,14 @@ server =
                 , with "many at once" many
                 , with "a large value" large
                 , with "messages" messages
+                , with "what waits" waiting
+                , with "what is not for a shared connection" shared
+                , task "after the end" <|
+                    do
+                        config <- Redis.config address |> Task.fromResult
+                        database <- Redis.withDatabase config Redis.errorToString Task.succeed
+                        result <- Task.attempt (Redis.increment 1 "e:n" database)
+                        Task.succeed (Expect.equal (Err (NotConnected "it was closed, as the task of withDatabase has ended")) result)
                 , task "a connection that breaks" <|
                     do
                         config <- Redis.config address |> Task.fromResult
@@ -132,8 +140,8 @@ mistakes database =
         fine <- said (Redis.command [ "strlen", "m:text" ] database)
         Task.succeed
             (Expect.equal
-                [ "ERR unknown command 'nosuch'"
-                , "WRONGTYPE Operation against a key holding the wrong kind of value"
+                [ "unknown command 'nosuch' (ERR)"
+                , "Operation against a key holding the wrong kind of value (WRONGTYPE)"
                 , "expected a whole number, but this is a text"
                 , "expected a whole number, but this is nothing"
                 , "3"
@@ -158,7 +166,7 @@ transactions database =
         after <- Redis.get "x:n" database
         Task.succeed
             (Expect.equal
-                ( ( 1, "abc" ), ( Err (Refused "ERR unknown command 'nosuch'"), Err (Refused "ERR value is not an integer or out of range") ), Just 2 )
+                ( ( 1, "abc" ), ( Err (Refused { code = "ERR", reason = "unknown command 'nosuch'" }), Err (Incomplete { code = "ERR", reason = "value is not an integer or out of range" }) ), Just 2 )
                 ( ( n, text ), ( unknown, failing ), after )
             )
 
@@ -203,7 +211,66 @@ messages database =
         Task.succeed (Expect.equal [ User "Ada" 0 Nothing, User "Ada" 1 Nothing, User "Ada" 2 Nothing ] found)
 
 
-{-| Another client has the server close it while a command waits. That one may have taken effect, and the next has a new connection.
+{-| It has others go on, and once it is cancelled the server gives it nothing any more.
+-}
+waiting : Database -> Task Error Expectation
+waiting database =
+    let
+        next : String -> Task Error (Maybe ( String, Int ))
+        next seconds =
+            Redis.command [ "blpop", "w:jobs", seconds ] database
+    in
+    do
+        Redis.execute [ "del", "w:jobs" ] database
+        both <-
+            Task.concurrent
+                [ next "0"
+                , do
+                    Task.sleep (Duration.milliseconds 30)
+                    Redis.execute [ "rpush", "w:jobs", "7" ] database
+                    Task.succeed Nothing
+                ]
+        cancelledOne <- Task.timeout (Duration.milliseconds 30) (next "0")
+        Task.sleep (Duration.milliseconds 30)
+        Redis.execute [ "rpush", "w:jobs", "8" ] database
+        kept <- next "0.1"
+        none <- next "0.05"
+        Task.succeed (Expect.equal ( ( [ Just ( "w:jobs", 7 ), Nothing ], Nothing ), Just ( "w:jobs", 8 ), Nothing ) ( ( both, cancelledOne ), kept, none ))
+
+
+shared : Database -> Task Error Expectation
+shared database =
+    let
+        code : Task Error a -> Task Error String
+        code asked =
+            Task.attempt asked
+                |> Task.map
+                    (\result ->
+                        case result of
+                            Err (Refused refused) ->
+                                refused.code
+
+                            _ ->
+                                "none"
+                    )
+    in
+    do
+        codes <-
+            [ [ "select", "1" ], [ "MULTI" ], [ "client", "reply", "skip" ], [ "subscribe", "a" ], [] ]
+                |> List.map (\words -> code (Redis.execute words database))
+                |> Task.sequence
+        inside <- code (Redis.transaction [ [ "incr", "s:n" ], [ "exec" ] ] database |> Task.map (List.sum >> max 0))
+        empty <- Task.attempt (Redis.set "s:none" noText database)
+        soon <- code (Redis.setFor Duration.zero "s:short" 1 database)
+        fine <- Redis.setFor (Duration.microseconds 1) "s:short" 1 database
+        Task.succeed
+            (Expect.equal
+                ( ( List.repeat 5 "NOTHERE", "NOTHERE" ), Err (Mismatch "Nothing is no value for Redis: a key without a value is one that was deleted"), ( "ERR", () ) )
+                ( ( codes, inside ), empty, ( soon, fine ) )
+            )
+
+
+{-| Another client has the server close it, and nobody notices.
 -}
 breaks : Redis.Config -> Database -> Task Error Expectation
 breaks config database =
@@ -211,34 +278,13 @@ breaks config database =
         id : Task Error Int
         id =
             Redis.command [ "client", "id" ] database
-
-        waiting : Task Error (Maybe ( String, String ))
-        waiting =
-            Redis.command [ "blpop", "b:none", "0" ] database
-
-        kill : Int -> Task Error Int
-        kill number =
-            Redis.withDatabase config identity (Redis.command [ "client", "kill", "id", String.fromInt number ])
     in
     do
         before <- id
-        both <-
-            Task.concurrent
-                [ Task.attempt waiting |> Task.map isLost
-                , Task.sleep (Duration.milliseconds 50) |> Task.andThen (\_ -> kill before) |> Task.map (\count -> count == 1)
-                ]
+        killed <- Redis.withDatabase config identity (Redis.command [ "client", "kill", "id", String.fromInt before ])
+        Task.sleep (Duration.milliseconds 20)
         after <- id
-        Task.succeed (Expect.equal ( [ True, True ], True ) ( both, after > before ))
-
-
-isLost : Result Error a -> Bool
-isLost result =
-    case result of
-        Err (Lost _) ->
-            True
-
-        _ ->
-            False
+        Task.succeed (Expect.equal ( 1, True ) ( killed, after > before ))
 
 
 {-| Nobody reads its answer, and others still get theirs.

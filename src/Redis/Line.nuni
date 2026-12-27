@@ -1,4 +1,4 @@
-module Redis.Line exposing (Line, Trouble(..), ask, open, subscribe)
+module Redis.Line exposing (Line, Trouble(..), ask, askAlone, open, subscribe)
 
 {-| A connection that all tasks share. Whoever has a question puts it into the line and waits. What stands there is sent together, and the server
 answers in the order in which it was asked, so nobody waits for another's answer before asking. A task that is cancelled leaves its question there;
@@ -6,6 +6,9 @@ nobody reads the answer.
 
 A question is in `asked` until it is sent and in `sent` until it is answered. If the connection breaks, those in `sent` may have taken effect and
 fail, and those in `asked` wait for the next connection, which is made when there is a question for it.
+
+As the connection is everybody's, no question may change what the next one means, and none may make the server wait: `Redis.Words` sees to that, and those
+that wait have a connection of their own.
 -}
 
 import Bytes exposing (Bytes)
@@ -22,17 +25,18 @@ import Tcp
 import Tls
 
 
-{-| Why there is no answer: no connection was made, or it broke.
+{-| Why there is no answer: no connection was made, it broke, or the server refused.
 -}
 type Trouble
     = NotOpen String
     | Cut String
+    | Told String
 
 
-{-| `asked` has the last question first, and `sent` the first batch first. `answered` counts what came, for `watch`.
+{-| `asked` has the last question first, and `sent` the first batch first. `answered` counts what came, for `watch`. Once it is `over`, nobody answers.
 -}
 type alias State =
-    { asked : List Question, sent : List (List Question), answered : Int }
+    { asked : List Question, sent : List (List Question), answered : Int, over : Bool }
 
 
 type alias Line =
@@ -61,9 +65,23 @@ ask commands line =
         let
             question =
                 { bytes = Bytes.concat (List.map Reply.command commands), count = List.length commands, answer = answer }
-        Cell.update (\state -> ( { state | asked = question :: state.asked }, () )) line
-        result <- Cell.wait (Maybe.map (\found -> ( Just found, found ))) answer
-        Task.fromResult (Result.map Reply.all result)
+        over <-
+            Cell.update
+                (\state ->
+                    if state.over then
+                        ( state, True )
+
+                    else
+                        ( { state | asked = question :: state.asked }, False )
+                )
+                line
+        if over then
+            Task.fail (NotOpen "it was closed, as the task of withDatabase has ended")
+
+        else
+            do
+                result <- Cell.wait (Maybe.map (\found -> ( Just found, found ))) answer
+                Task.fromResult (Result.map Reply.all result)
 
 
 answered : Result Trouble Bytes -> Question -> Task x ()
@@ -76,13 +94,23 @@ answered result { answer } =
 open : (Trouble -> x) -> Settings -> (Line -> Task x a) -> Task x a
 open failure settings use =
     do
-        line <- Cell.new { asked = [], sent = [], answered = 0 }
+        line <- Cell.new { asked = [], sent = [], answered = 0, over = False }
         Task.race
             (do
                 _ <- ask [ [ Bytes.fromString "ping" ] ] line |> Task.mapError failure
                 use line
             )
             [ keep settings line ]
+            |> Task.finally (close line)
+
+
+{-| Who still asks is told so, and does not wait for ever.
+-}
+close : Line -> Task x ()
+close line =
+    do
+        left <- Cell.update (\state -> ( { state | asked = [], sent = [], over = True }, state.asked :: state.sent )) line
+        Task.forEach (Task.forEach (answered (Err (Cut "the task of withDatabase has ended")))) left
 
 
 keep : Settings -> Line -> Task x a
@@ -99,15 +127,15 @@ keep settings line =
             line
         ended <- Task.attempt (connected settings (talk line))
         case ended of
-            Err (NotOpen why) ->
-                do
-                    asked <- Cell.update (\state -> ( { state | asked = [] }, state.asked )) line
-                    Task.forEach (answered (Err (NotOpen why))) asked
-
             Err (Cut why) ->
                 do
                     sent <- Cell.update (\state -> ( { state | sent = [] }, state.sent )) line
                     Task.forEach (Task.forEach (answered (Err (Cut why)))) sent
+
+            Err trouble ->
+                do
+                    asked <- Cell.update (\state -> ( { state | asked = [] }, state.asked )) line
+                    Task.forEach (answered (Err trouble)) asked
 
             Ok never ->
                 never
@@ -300,7 +328,7 @@ notOpen trouble =
         Cut why ->
             NotOpen why
 
-        NotOpen _ ->
+        _ ->
             trouble
 
 
@@ -334,6 +362,23 @@ values wire count before =
 
                     Nothing ->
                         Task.fail (Cut "the server closed the connection")
+
+
+
+-- ALONE
+
+
+{-| Asks over a connection of its own, for what makes the server wait. It is closed if the task is cancelled, and the server then waits no more.
+-}
+askAlone : Settings -> List Bytes -> Task Trouble (List Reply)
+askAlone settings words =
+    connected settings
+        (\wire rest ->
+            do
+                send wire [ Reply.command words ]
+                ( bytes, _ ) <- values wire 1 rest
+                Task.succeed (Reply.all bytes)
+        )
 
 
 
@@ -378,7 +423,7 @@ heard news wire before =
                                     Task.succeed True
 
                             Refusal why ->
-                                Task.fail (NotOpen why)
+                                Task.fail (Told why)
 
                             _ ->
                                 Task.succeed True

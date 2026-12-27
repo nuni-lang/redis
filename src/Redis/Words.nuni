@@ -1,0 +1,44 @@
+module Redis.Words exposing (Way(..), way)
+
+{-| Which commands go over the connection that all share.
+-}
+
+
+type Way
+    = Shared
+    | Alone
+    | Refused String
+
+
+{-| `Alone` is what makes the server wait, and so everybody behind it. `Refused` is what would change the meaning of what others send, or has not one answer.
+-}
+way : List String -> Way
+way words =
+    case List.map String.toUpper words of
+        [] ->
+            Refused "a command needs a name"
+
+        name :: rest ->
+            if List.member name [ "BLPOP", "BRPOP", "BLMOVE", "BLMPOP", "BRPOPLPUSH", "BZPOPMIN", "BZPOPMAX", "BZMPOP" ] then
+                Alone
+
+            else if (name == "XREAD" || name == "XREADGROUP") && List.member "BLOCK" (List.takeWhile (\word -> word /= "STREAMS") rest) then
+                Alone
+
+            else if List.member name [ "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH" ] then
+                Refused "for that there is Redis.transaction, as all tasks share the connection"
+
+            else if List.member name [ "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE" ] then
+                Refused "for that there is Redis.listen, as all tasks share the connection"
+
+            else if List.member name [ "SELECT", "AUTH", "HELLO" ] then
+                Refused "that belongs into the address of the database, as all tasks share the connection"
+
+            else if
+                List.member name [ "RESET", "QUIT", "MONITOR", "SYNC", "PSYNC", "ASKING", "READONLY", "READWRITE", "WAIT", "WAITAOF" ]
+                    || (name == "CLIENT" && List.any (\word -> List.member word [ "REPLY", "TRACKING", "CACHING" ]) (List.take 1 rest))
+            then
+                Refused "that is about the connection, which all tasks share"
+
+            else
+                Shared
