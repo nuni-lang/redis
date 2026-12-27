@@ -1,0 +1,271 @@
+module ServerTest exposing (server)
+
+{-| What needs a server: these run if `REDIS_TEST_URL` is the address of a database that they may change.
+-}
+
+import Bytes
+import Dict
+import Duration
+import Env
+import Expect exposing (Expectation)
+import Redis exposing (Database, Error(..))
+import Stream
+import Task exposing (Task)
+import Test exposing (Test, describe, task, test)
+
+
+type alias User =
+    { name : String, visits : Int, note : Maybe String }
+
+
+server : Test
+server =
+    case Env.get "REDIS_TEST_URL" of
+        Nothing ->
+            test "NOT RUN: REDIS_TEST_URL is not set" (\_ -> Expect.pass)
+
+        Just address ->
+            let
+                with name use =
+                    task name <|
+                        do
+                            config <- Redis.config address |> Task.fromResult
+                            Redis.withDatabase config Redis.errorToString (use >> Task.mapError Redis.errorToString)
+            in
+            describe "with a server"
+                [ with "values" values
+                , with "time" expiry
+                , with "commands" commands
+                , with "mistakes" mistakes
+                , with "transactions" transactions
+                , with "many at once" many
+                , with "a large value" large
+                , with "messages" messages
+                , task "a connection that breaks" <|
+                    do
+                        config <- Redis.config address |> Task.fromResult
+                        Redis.withDatabase config identity (breaks config) |> Task.mapError Redis.errorToString
+                , with "a task that is cancelled" cancelled
+                , task "a wrong password" (wrong "redis://nobody:no@127.0.0.1" address "cannot connect to Redis: WRONGPASS invalid username-password pair or user is disabled.")
+                , task "no server" (wrong "redis://127.0.0.1:1" "redis://127.0.0.1:1" "cannot connect to Redis: the connection was refused")
+                ]
+
+
+values : Database -> Task Error Expectation
+values database =
+    do
+        Redis.set "v:text" "a\u{000D}\nb 💡" database
+        Redis.set "v:number" 41 database
+        Redis.set "v:user" { name = "Ada", visits = 3, note = Nothing } database
+        Redis.set "v:bytes" (Bytes.fromList [ 0, 255, 13, 10 ]) database
+        text <- Redis.get "v:text" database
+        n <- Redis.increment 1 "v:number" database
+        number <- Redis.get "v:number" database
+        user <- Redis.get "v:user" database
+        bytes <- Redis.get "v:bytes" database
+        there <- Redis.delete "v:text" database
+        gone <- Redis.delete "v:text" database
+        none <- Redis.get "v:text" database
+        Task.succeed
+            (Expect.equal
+                ( ( Just "a\u{000D}\nb 💡", ( 42, Just 42 ), Just (User "Ada" 3 Nothing) ), Just (Bytes.fromList [ 0, 255, 13, 10 ]), ( True, False, noText ) )
+                ( ( text, ( n, number ), user ), bytes, ( there, gone, none ) )
+            )
+
+
+noText : Maybe String
+noText =
+    Nothing
+
+
+expiry : Database -> Task Error Expectation
+expiry database =
+    do
+        Redis.setFor (Duration.milliseconds 50) "t:short" 1 database
+        before <- Redis.get "t:short" database
+        Task.sleep (Duration.milliseconds 80)
+        after <- Redis.get "t:short" database
+        Task.succeed (Expect.equal ( Just 1, noText ) ( before, after ))
+
+
+commands : Database -> Task Error Expectation
+commands database =
+    do
+        _ <- Redis.delete "c:hash" database
+        _ <- Redis.delete "c:list" database
+        added <- Redis.command [ "hset", "c:hash", "name", "Ada", "visits", "3" ] database
+        record <- Redis.command [ "hgetall", "c:hash" ] database
+        dict <- Redis.command [ "hgetall", "c:hash" ] database
+        length <- Redis.command [ "rpush", "c:list", "a", "b", "c" ] database
+        list <- Redis.command [ "lrange", "c:list", "0", "-1" ] database
+        score <- Redis.command [ "zadd", "c:scores", "1.5", "x" ] database |> Task.map (max 1)
+        real <- Redis.command [ "zscore", "c:scores", "x" ] database
+        Task.succeed
+            (Expect.equal
+                ( ( 2, User "Ada" 3 Nothing, Dict.fromList [ ( "name", "Ada" ), ( "visits", "3" ) ] ), ( 3, [ "a", "b", "c" ] ), ( 1, 1.5 ) )
+                ( ( added, record, dict ), ( length, list ), ( score, real ) )
+            )
+
+
+mistakes : Database -> Task Error Expectation
+mistakes database =
+    let
+        said : Task Error Int -> Task x String
+        said asked =
+            Task.attempt asked
+                |> Task.map
+                    (\result ->
+                        case result of
+                            Ok n ->
+                                String.fromInt n
+
+                            Err error ->
+                                Redis.errorToString error
+                    )
+    in
+    do
+        Redis.set "m:text" "abc" database
+        unknown <- said (Redis.command [ "nosuch" ] database)
+        kind <- said (Redis.command [ "llen", "m:text" ] database)
+        mismatch <- said (Redis.get "m:text" database |> Task.map (Maybe.withDefault 0))
+        null <- said (Redis.command [ "get", "m:none" ] database)
+        fine <- said (Redis.command [ "strlen", "m:text" ] database)
+        Task.succeed
+            (Expect.equal
+                [ "ERR unknown command 'nosuch'"
+                , "WRONGTYPE Operation against a key holding the wrong kind of value"
+                , "expected a whole number, but this is a text"
+                , "expected a whole number, but this is nothing"
+                , "3"
+                ]
+                [ unknown, kind, mismatch, null, fine ]
+            )
+
+
+transactions : Database -> Task Error Expectation
+transactions database =
+    let
+        refused : List (List String) -> Task x (Result Error (List Int))
+        refused all =
+            Task.attempt (Redis.transaction all database)
+    in
+    do
+        Redis.set "x:text" "abc" database
+        _ <- Redis.delete "x:n" database
+        ( n, text ) <- Redis.transaction [ [ "incr", "x:n" ], [ "get", "x:text" ] ] database
+        unknown <- refused [ [ "incr", "x:n" ], [ "nosuch" ] ]
+        failing <- refused [ [ "incr", "x:text" ], [ "incr", "x:n" ] ]
+        after <- Redis.get "x:n" database
+        Task.succeed
+            (Expect.equal
+                ( ( 1, "abc" ), ( Err (Refused "ERR unknown command 'nosuch'"), Err (Refused "ERR value is not an integer or out of range") ), Just 2 )
+                ( ( n, text ), ( unknown, failing ), after )
+            )
+
+
+{-| Each gets the answer to its own question.
+-}
+many : Database -> Task Error Expectation
+many database =
+    do
+        echoes <-
+            List.range 1 20000
+                |> List.map (\n -> Redis.command [ "echo", String.repeat (modBy 50 n) "x" ++ String.fromInt n ] database |> Task.map (\text -> text == String.repeat (modBy 50 n) "x" ++ String.fromInt n))
+                |> Task.concurrent
+        Task.succeed (Expect.equal ( 20000, True ) ( List.length echoes, List.all identity echoes ))
+
+
+large : Database -> Task Error Expectation
+large database =
+    let
+        text =
+            String.repeat 1000000 "ab\u{000D}\ncd💡"
+    in
+    do
+        Redis.set "l:text" text database
+        found <- Redis.get "l:text" database
+        _ <- Redis.delete "l:text" database
+        Task.succeed (Expect.equal True (found == Just text))
+
+
+messages : Database -> Task Error Expectation
+messages database =
+    let
+        sender : Int -> Task Error a
+        sender n =
+            do
+                heard <- Redis.publish "news" (User "Ada" n Nothing) database
+                Task.sleep (Duration.milliseconds 5)
+                sender (if heard > 0 then n + 1 else n)
+    in
+    do
+        found <- Task.race (Redis.listen "news" database |> Stream.take 3 |> Stream.toList) [ sender 0 ]
+        Task.succeed (Expect.equal [ User "Ada" 0 Nothing, User "Ada" 1 Nothing, User "Ada" 2 Nothing ] found)
+
+
+{-| Another client has the server close it while a command waits. That one may have taken effect, and the next has a new connection.
+-}
+breaks : Redis.Config -> Database -> Task Error Expectation
+breaks config database =
+    let
+        id : Task Error Int
+        id =
+            Redis.command [ "client", "id" ] database
+
+        waiting : Task Error (Maybe ( String, String ))
+        waiting =
+            Redis.command [ "blpop", "b:none", "0" ] database
+
+        kill : Int -> Task Error Int
+        kill number =
+            Redis.withDatabase config identity (Redis.command [ "client", "kill", "id", String.fromInt number ])
+    in
+    do
+        before <- id
+        both <-
+            Task.concurrent
+                [ Task.attempt waiting |> Task.map isLost
+                , Task.sleep (Duration.milliseconds 50) |> Task.andThen (\_ -> kill before) |> Task.map (\count -> count == 1)
+                ]
+        after <- id
+        Task.succeed (Expect.equal ( [ True, True ], True ) ( both, after > before ))
+
+
+isLost : Result Error a -> Bool
+isLost result =
+    case result of
+        Err (Lost _) ->
+            True
+
+        _ ->
+            False
+
+
+{-| Nobody reads its answer, and others still get theirs.
+-}
+cancelled : Database -> Task Error Expectation
+cancelled database =
+    do
+        never <- Task.timeout (Duration.microseconds 1) (Redis.command [ "echo", "first" ] database)
+        text <- Redis.command [ "echo", "second" ] database
+        Task.succeed (Expect.equal ( True, "second" ) ( never == Nothing || never == Just "first", text ))
+
+
+wrong : String -> String -> String -> Task String Expectation
+wrong start address expected =
+    let
+        -- The same server, with another password.
+        port =
+            String.split ":" address |> List.last |> Maybe.withDefault ""
+
+        full =
+            if start == address then
+                address
+
+            else
+                start ++ ":" ++ port
+    in
+    do
+        config <- Redis.config full |> Task.fromResult
+        result <- Task.attempt (Redis.withDatabase config Redis.errorToString (\_ -> Task.succeed ()))
+        Task.succeed (Expect.equal (Err expected) result)

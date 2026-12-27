@@ -1,0 +1,625 @@
+module Redis.Reply exposing (Reply(..), Scan(..), all, command, decode, encode, scan)
+
+{-| What is said to a server and what it answers: Redis' protocol, RESP3.
+-}
+
+import Bytes exposing (Bytes)
+import Codec exposing (Decode, Encode, Problem, Reader(..), Writer(..))
+import Json
+import Json.Decode
+
+
+type Reply
+    = Text Bytes
+    | Whole Int
+    | Real Float
+    | Yes Bool
+    | Nil
+    | Items (List Reply)
+    | Pairs (List ( Reply, Reply ))
+    | Refusal String
+    | Inside Json.Node
+
+
+
+-- COMMANDS
+
+
+command : List Bytes -> Bytes
+command words =
+    List.foldl
+        (\word before -> before |> put "$" (Bytes.width word) |> with word |> with lineEnd)
+        (put "*" (List.length words) Bytes.empty)
+        words
+
+
+put : String -> Int -> Bytes -> Bytes
+put kind n before =
+    with (Bytes.fromString (kind ++ String.fromInt n ++ "\u{000D}\n")) before
+
+
+with : Bytes -> Bytes -> Bytes
+with more before =
+    Bytes.append before more
+
+
+lineEnd : Bytes
+lineEnd =
+    Bytes.fromString "\u{000D}\n"
+
+
+
+-- WHERE AN ANSWER ENDS
+
+
+{-| How far a server's bytes were looked at: up to a place, from where so many values are still to come. This is all there is to know, however deep they
+are in each other: a list of three is a value that has three more behind it.
+-}
+type Scan
+    = Upto Int Int
+    | Broken String
+
+
+scan : Bytes -> Int -> Int -> Scan
+scan bytes from count =
+    if count == 0 then
+        Upto from 0
+
+    else
+        case Bytes.indexOf lineEnd from bytes of
+            Nothing ->
+                Upto from count
+
+            Just end ->
+                let
+                    after =
+                        end + 2
+                in
+                case kindAt from bytes of
+                    '$' ->
+                        behind bytes from count after (sizeAt from end bytes)
+
+                    '=' ->
+                        behind bytes from count after (sizeAt from end bytes)
+
+                    '!' ->
+                        behind bytes from count after (sizeAt from end bytes)
+
+                    '*' ->
+                        within bytes count after 1 (sizeAt from end bytes)
+
+                    '~' ->
+                        within bytes count after 1 (sizeAt from end bytes)
+
+                    '>' ->
+                        within bytes count after 1 (sizeAt from end bytes)
+
+                    '%' ->
+                        within bytes count after 2 (sizeAt from end bytes)
+
+                    -- What is said about the value that comes next.
+                    '|' ->
+                        within bytes (count + 1) after 2 (sizeAt from end bytes)
+
+                    kind ->
+                        if String.contains (String.fromChar kind) "+-:_,#(" then
+                            scan bytes after (count - 1)
+
+                        else
+                            Broken "this is not a Redis server"
+
+
+{-| A text of so many bytes, which may have line ends in it. -1 stands for nothing.
+-}
+behind : Bytes -> Int -> Int -> Int -> Maybe Int -> Scan
+behind bytes from count after size =
+    case size of
+        Just n ->
+            let
+                end =
+                    after + n + 2
+            in
+            if n < 0 then
+                scan bytes after (count - 1)
+
+            else if end > Bytes.width bytes then
+                Upto from count
+
+            else
+                scan bytes end (count - 1)
+
+        Nothing ->
+            Broken "a size that is no number"
+
+
+within : Bytes -> Int -> Int -> Int -> Maybe Int -> Scan
+within bytes count after each size =
+    case size of
+        Just n ->
+            scan bytes after (count - 1 + max 0 n * each)
+
+        Nothing ->
+            Broken "a size that is no number"
+
+
+kindAt : Int -> Bytes -> Char
+kindAt at bytes =
+    Bytes.get at bytes |> Maybe.withDefault 0 |> Char.fromCode
+
+
+sizeAt : Int -> Int -> Bytes -> Maybe Int
+sizeAt from end bytes =
+    textAt (from + 1) end bytes |> String.toInt
+
+
+textAt : Int -> Int -> Bytes -> String
+textAt from end bytes =
+    Bytes.slice from end bytes |> Bytes.toStringLossy
+
+
+
+-- READING
+
+
+{-| All values in bytes that `scan` found to be whole.
+-}
+all : Bytes -> List Reply
+all bytes =
+    allFrom bytes 0 []
+
+
+allFrom : Bytes -> Int -> List Reply -> List Reply
+allFrom bytes from before =
+    if from >= Bytes.width bytes then
+        before
+
+    else
+        let
+            ( reply, after ) =
+                one bytes from
+        in
+        allFrom bytes after (List.push reply before)
+
+
+one : Bytes -> Int -> ( Reply, Int )
+one bytes from =
+    let
+        end =
+            Bytes.indexOf lineEnd from bytes |> Maybe.withDefault (Bytes.width bytes)
+
+        after =
+            end + 2
+
+        line =
+            textAt (from + 1) end bytes
+
+        size =
+            String.toInt line |> Maybe.withDefault 0
+
+        text what skipped =
+            if size < 0 then
+                ( Nil, after )
+
+            else
+                ( what (Bytes.slice (after + skipped) (after + size) bytes), after + size + 2 )
+
+        list what count =
+            if size < 0 then
+                ( Nil, after )
+
+            else
+                some bytes after count [] |> Tuple.mapFirst what
+    in
+    case kindAt from bytes of
+        '$' ->
+            text Text 0
+
+        -- The first four say what it is, such as `txt:`.
+        '=' ->
+            text Text 4
+
+        '!' ->
+            text (Bytes.toStringLossy >> Refusal) 0
+
+        '-' ->
+            ( Refusal line, after )
+
+        ':' ->
+            ( Whole size, after )
+
+        ',' ->
+            ( Real (realOf line), after )
+
+        '#' ->
+            ( Yes (line == "t"), after )
+
+        '_' ->
+            ( Nil, after )
+
+        '%' ->
+            list (pairs >> Pairs) (size * 2)
+
+        '|' ->
+            one bytes (Tuple.second (some bytes after (size * 2) []))
+
+        kind ->
+            if kind == '*' || kind == '~' || kind == '>' then
+                list Items size
+
+            else
+                ( Text (Bytes.slice (from + 1) end bytes), after )
+
+
+some : Bytes -> Int -> Int -> List Reply -> ( List Reply, Int )
+some bytes from count before =
+    if count <= 0 then
+        ( before, from )
+
+    else
+        let
+            ( reply, after ) =
+                one bytes from
+        in
+        some bytes after (count - 1) (List.push reply before)
+
+
+pairs : List Reply -> List ( Reply, Reply )
+pairs replies =
+    case replies of
+        a :: b :: rest ->
+            ( a, b ) :: pairs rest
+
+        _ ->
+            []
+
+
+realOf : String -> Float
+realOf line =
+    case line of
+        "inf" ->
+            1 / 0
+
+        "-inf" ->
+            -1 / 0
+
+        _ ->
+            String.toFloat line |> Maybe.withDefault (0 / 0)
+
+
+
+-- AS A TYPE
+
+
+{-| Text, numbers and bytes are themselves, and all else is JSON.
+-}
+encode : Encode a => a -> Bytes
+encode a =
+    case Codec.encode a Empty of
+        Single bytes ->
+            bytes
+
+        _ ->
+            Bytes.fromString (Json.encode a)
+
+
+type Plain
+    = Empty
+    | Single Bytes
+    | More
+
+
+text_ : String -> Plain -> Plain
+text_ =
+    Bytes.fromString >> bytes_
+
+
+bytes_ : Bytes -> Plain -> Plain
+bytes_ bytes before =
+    case before of
+        Empty ->
+            Single bytes
+
+        _ ->
+            More
+
+
+instance Writer Plain where
+    writeNull _ =
+        More
+
+    writeBool b =
+        text_
+            (if b then
+                "1"
+
+             else
+                "0"
+            )
+
+    writeInt n =
+        text_ (String.fromInt n)
+
+    writeFloat x =
+        text_ (String.fromFloat x)
+
+    writeString =
+        text_
+
+    writeBytes =
+        bytes_
+
+    startList _ _ =
+        More
+
+    nextItem _ _ =
+        More
+
+    endList _ =
+        More
+
+    startObject _ _ =
+        More
+
+    nextField _ _ _ =
+        More
+
+    endObject _ =
+        More
+
+
+decode : Decode a => Reply -> Result Problem a
+decode =
+    Codec.decode
+
+
+expected : String -> Reply -> Result Problem a
+expected what reply =
+    Err
+        (Codec.problem
+            ("expected "
+                ++ what
+                ++ ", but this is "
+                ++
+                    (case reply of
+                        Nil ->
+                            "nothing"
+
+                        Items _ ->
+                            "a list"
+
+                        Pairs _ ->
+                            "a map"
+
+                        Text _ ->
+                            "a text"
+
+                        Refusal reason ->
+                            "an error: " ++ reason
+
+                        _ ->
+                            "a single value"
+                    )
+            )
+        )
+
+
+stringOf : Reply -> Maybe String
+stringOf reply =
+    case reply of
+        Text bytes ->
+            Bytes.toString bytes
+
+        Whole n ->
+            Just (String.fromInt n)
+
+        Real x ->
+            Just (String.fromFloat x)
+
+        _ ->
+            Nothing
+
+
+{-| A list or a record in a single text is JSON.
+-}
+json : String -> (Json.Node -> Result Problem a) -> Reply -> Result Problem a
+json what use reply =
+    case reply of
+        Inside node ->
+            use node
+
+        Text bytes ->
+            case Json.Decode.decodeBytes Json.reader bytes of
+                Ok node ->
+                    use node
+
+                Err why ->
+                    Err (Codec.problem ("expected " ++ what ++ " as JSON: " ++ Json.errorToString why))
+
+        _ ->
+            expected what reply
+
+
+{-| The names and values of a map. Commands that are older than maps give a list with a name and a value in turn, also with this protocol.
+-}
+entries : Reply -> Maybe (List ( String, Reply ))
+entries reply =
+    let
+        named =
+            List.map (\( name, value ) -> stringOf name |> Maybe.map (\key -> ( key, value ))) >> Maybe.sequence
+    in
+    case reply of
+        Pairs found ->
+            named found
+
+        Items found ->
+            if modBy 2 (List.length found) == 0 then
+                named (pairs found)
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
+
+
+instance Reader Reply where
+    readNull reply =
+        case reply of
+            Inside node ->
+                readNull node
+
+            _ ->
+                reply == Nil
+
+    readBool reply =
+        case reply of
+            Yes b ->
+                Ok b
+
+            Inside node ->
+                readBool node
+
+            _ ->
+                case stringOf reply of
+                    Just "1" ->
+                        Ok True
+
+                    Just "0" ->
+                        Ok False
+
+                    _ ->
+                        expected "true or false" reply
+
+    readInt reply =
+        case reply of
+            Whole n ->
+                Ok n
+
+            Inside node ->
+                readInt node
+
+            _ ->
+                case stringOf reply |> Maybe.andThen String.toInt of
+                    Just n ->
+                        Ok n
+
+                    Nothing ->
+                        expected "a whole number" reply
+
+    readFloat reply =
+        case reply of
+            Real x ->
+                Ok x
+
+            Inside node ->
+                readFloat node
+
+            _ ->
+                case stringOf reply |> Maybe.andThen String.toFloat of
+                    Just x ->
+                        Ok x
+
+                    Nothing ->
+                        expected "a number" reply
+
+    readString reply =
+        case reply of
+            Inside node ->
+                readString node
+
+            _ ->
+                case stringOf reply of
+                    Just text ->
+                        Ok text
+
+                    Nothing ->
+                        expected "text" reply
+
+    readBytes reply =
+        case reply of
+            Text bytes ->
+                Ok bytes
+
+            Inside node ->
+                readBytes node
+
+            _ ->
+                expected "bytes" reply
+
+    foldItems f done reply =
+        case reply of
+            Items found ->
+                foldFrom f 0 found done
+
+            Pairs found ->
+                foldFrom f 0 (List.map (\( name, value ) -> Items [ name, value ]) found) done
+
+            _ ->
+                json "a list" (foldItems (\i node -> f i (Inside node)) done) reply
+
+    foldFields f done reply =
+        case entries reply of
+            Just found ->
+                foldEntries f found done
+
+            Nothing ->
+                json "a record" (foldFields (\name node -> f name (Inside node)) done) reply
+
+    findField name reply =
+        case entries reply of
+            Just found ->
+                List.find (\( key, _ ) -> key == name) found |> Maybe.map Tuple.second
+
+            Nothing ->
+                json "a record" (findField name >> Ok) reply |> Result.withDefault Nothing |> Maybe.map Inside
+
+    readObject reply =
+        case entries reply of
+            Just _ ->
+                Ok ()
+
+            Nothing ->
+                json "a record" readObject reply
+
+    onlyField reply =
+        case entries reply of
+            Just [ found ] ->
+                Just found
+
+            Just _ ->
+                Nothing
+
+            Nothing ->
+                json "a record" (onlyField >> Ok) reply |> Result.withDefault Nothing |> Maybe.map (Tuple.mapSecond Inside)
+
+    itemOf i count reply =
+        case reply of
+            Items found ->
+                if List.length found == count then
+                    List.get i found |> Result.fromMaybe (Codec.problem "there is no such element")
+
+                else
+                    Err (Codec.problem ("expected " ++ String.fromInt count ++ " elements, but there are " ++ String.fromInt (List.length found)))
+
+            _ ->
+                json "a list" (itemOf i count >> Result.map Inside) reply
+
+
+foldFrom : (Int -> Reply -> b -> Result Problem b) -> Int -> List Reply -> b -> Result Problem b
+foldFrom f i replies done =
+    case replies of
+        [] ->
+            Ok done
+
+        reply :: rest ->
+            f i reply done |> Result.andThen (foldFrom f (i + 1) rest)
+
+
+foldEntries : (String -> Reply -> b -> Result Problem b) -> List ( String, Reply ) -> b -> Result Problem b
+foldEntries f found done =
+    case found of
+        [] ->
+            Ok done
+
+        ( name, value ) :: rest ->
+            f name value done |> Result.andThen (foldEntries f rest)

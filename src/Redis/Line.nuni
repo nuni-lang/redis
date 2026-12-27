@@ -1,0 +1,391 @@
+module Redis.Line exposing (Line, Trouble(..), ask, open, subscribe)
+
+{-| A connection that all tasks share. Whoever has a question puts it into the line and waits. What stands there is sent together, and the server
+answers in the order in which it was asked, so nobody waits for another's answer before asking. A task that is cancelled leaves its question there;
+nobody reads the answer.
+
+A question is in `asked` until it is sent and in `sent` until it is answered. If the connection breaks, those in `sent` may have taken effect and
+fail, and those in `asked` wait for the next connection, which is made when there is a question for it.
+-}
+
+import Bytes exposing (Bytes)
+import Cell exposing (Cell)
+import Channel
+import Duration exposing (Duration)
+import Net
+import Redis.Reply as Reply exposing (Reply(..), Scan(..))
+import Redis.Settings exposing (Settings)
+import Sink
+import Stream exposing (Stream)
+import Task exposing (Task)
+import Tcp
+import Tls
+
+
+{-| Why there is no answer: no connection was made, or it broke.
+-}
+type Trouble
+    = NotOpen String
+    | Cut String
+
+
+{-| `asked` has the last question first, and `sent` the first batch first. `answered` counts what came, for `watch`.
+-}
+type alias State =
+    { asked : List Question, sent : List (List Question), answered : Int }
+
+
+type alias Line =
+    Cell State
+
+
+{-| `count` is how many values the server gives for it.
+-}
+type alias Question =
+    { bytes : Bytes, count : Int, answer : Cell (Maybe (Result Trouble Bytes)) }
+
+
+{-| How long the server may take to answer anything at all.
+-}
+patience : Duration
+patience =
+    Duration.seconds 10
+
+
+{-| Sends commands together, so that no other comes in between, and gives an answer for each.
+-}
+ask : List (List Bytes) -> Line -> Task Trouble (List Reply)
+ask commands line =
+    do
+        answer <- Cell.new Nothing
+        let
+            question =
+                { bytes = Bytes.concat (List.map Reply.command commands), count = List.length commands, answer = answer }
+        Cell.update (\state -> ( { state | asked = question :: state.asked }, () )) line
+        result <- Cell.wait (Maybe.map (\found -> ( Just found, found ))) answer
+        Task.fromResult (Result.map Reply.all result)
+
+
+answered : Result Trouble Bytes -> Question -> Task x ()
+answered result { answer } =
+    Cell.update (\before -> ( Just (Maybe.withDefault result before), () )) answer
+
+
+{-| Has a connection for as long as the task runs. The first is made at once, so that a wrong password is no surprise later.
+-}
+open : (Trouble -> x) -> Settings -> (Line -> Task x a) -> Task x a
+open failure settings use =
+    do
+        line <- Cell.new { asked = [], sent = [], answered = 0 }
+        Task.race
+            (do
+                _ <- ask [ [ Bytes.fromString "ping" ] ] line |> Task.mapError failure
+                use line
+            )
+            [ keep settings line ]
+
+
+keep : Settings -> Line -> Task x a
+keep settings line =
+    do
+        Cell.wait
+            (\state ->
+                if List.isEmpty state.asked then
+                    Nothing
+
+                else
+                    Just ( state, () )
+            )
+            line
+        ended <- Task.attempt (connected settings (talk line))
+        case ended of
+            Err (NotOpen why) ->
+                do
+                    asked <- Cell.update (\state -> ( { state | asked = [] }, state.asked )) line
+                    Task.forEach (answered (Err (NotOpen why))) asked
+
+            Err (Cut why) ->
+                do
+                    sent <- Cell.update (\state -> ( { state | sent = [] }, state.sent )) line
+                    Task.forEach (Task.forEach (answered (Err (Cut why)))) sent
+
+            Ok never ->
+                never
+        keep settings line
+
+
+talk : Line -> Tcp.Connection -> Bytes -> Task Trouble (Task x a)
+talk line wire rest =
+    Task.race (write line wire)
+        [ read line wire rest
+        , watch line Nothing
+        ]
+
+
+write : Line -> Tcp.Connection -> Task Trouble a
+write line wire =
+    do
+        batch <-
+            Cell.wait
+                (\state ->
+                    case List.reverse state.asked of
+                        [] ->
+                            Nothing
+
+                        questions ->
+                            Just ( { state | asked = [], sent = List.push questions state.sent }, questions )
+                )
+                line
+        send wire (List.map .bytes batch)
+        write line wire
+
+
+send : Tcp.Connection -> List Bytes -> Task Trouble ()
+send wire pieces =
+    Sink.write (Bytes.concat pieces) (Tcp.output wire)
+        |> Task.mapError (Stream.errorToString >> Cut)
+
+
+{-| What came and was not used yet, how far it was looked at, and who the next answers are for.
+-}
+type alias Reading =
+    { bytes : Bytes, scan : Scan, next : List Question }
+
+
+read : Line -> Tcp.Connection -> Bytes -> Task Trouble a
+read line wire rest =
+    do
+        _ <-
+            Tcp.input wire
+                |> Stream.mapError (Stream.errorToString >> Cut)
+                |> Stream.foldTask
+                    (\piece reading ->
+                        do
+                            Cell.update (\state -> ( { state | answered = state.answered + 1 }, () )) line
+                            answers line { reading | bytes = Bytes.append reading.bytes piece }
+                    )
+                    { bytes = rest, scan = Upto 0 0, next = [] }
+        Task.fail (Cut "the server closed the connection")
+
+
+answers : Line -> Reading -> Task Trouble Reading
+answers line reading =
+    case reading.next of
+        [] ->
+            if Bytes.width reading.bytes == 0 then
+                Task.succeed reading
+
+            else
+                do
+                    batch <- Cell.read line |> Task.map (.sent >> List.head >> Maybe.withDefault [])
+                    case batch of
+                        first :: _ ->
+                            answers line { reading | next = batch, scan = Upto 0 first.count }
+
+                        -- A server that is about to close says why, unasked.
+                        [] ->
+                            Task.fail (Cut (Bytes.toStringLossy reading.bytes |> String.trim))
+
+        question :: others ->
+            case scanned reading of
+                Upto end 0 ->
+                    do
+                        answered (Ok (Bytes.slice 0 end reading.bytes)) question
+                        if List.isEmpty others then
+                            Cell.update (\state -> ( { state | sent = List.drop 1 state.sent }, () )) line
+
+                        else
+                            Task.succeed ()
+                        answers line
+                            { bytes = Bytes.slice end (Bytes.width reading.bytes) reading.bytes
+                            , scan = Upto 0 (List.head others |> Maybe.map .count |> Maybe.withDefault 0)
+                            , next = others
+                            }
+
+                Broken why ->
+                    Task.fail (Cut why)
+
+                more ->
+                    Task.succeed { reading | scan = more }
+
+
+scanned : Reading -> Scan
+scanned { bytes, scan } =
+    case scan of
+        Upto from count ->
+            Reply.scan bytes from count
+
+        Broken _ ->
+            scan
+
+
+{-| Fails if questions were sent and nothing came for too long: a network that is gone does not say so. `before` is what had come at the last look, if
+there were questions then.
+-}
+watch : Line -> Maybe Int -> Task Trouble a
+watch line before =
+    do
+        Task.sleep patience
+        state <- Cell.read line
+        if List.isEmpty state.sent then
+            watch line Nothing
+
+        else if before == Just state.answered then
+            Task.fail (Cut "the server did not answer for 10 seconds")
+
+        else
+            watch line (Just state.answered)
+
+
+
+-- CONNECTIONS
+
+
+connected : Settings -> (Tcp.Connection -> Bytes -> Task Trouble a) -> Task Trouble a
+connected settings use =
+    if settings.secure then
+        Tls.connect { host = settings.host, port = settings.port } (Tls.errorToString >> NotOpen) (greeted settings use)
+
+    else
+        Tcp.connect { host = settings.host, port = settings.port } (Net.errorToString >> NotOpen) (greeted settings use)
+
+
+{-| Logs in and chooses the database, for which there are 5 seconds.
+-}
+greeted : Settings -> (Tcp.Connection -> Bytes -> Task Trouble a) -> Tcp.Connection -> Task Trouble a
+greeted settings use wire =
+    let
+        login =
+            case settings.password () of
+                "" ->
+                    []
+
+                password ->
+                    [ "auth"
+                    , if settings.user == "" then
+                        "default"
+
+                      else
+                        settings.user
+                    , password
+                    ]
+
+        commands =
+            [ [ "hello", "3" ] ++ login, [ "select", String.fromInt settings.database ] ]
+    in
+    do
+        greeting <-
+            Task.timeout (Duration.seconds 5)
+                (do
+                    send wire (List.map (List.map Bytes.fromString >> Reply.command) commands)
+                    values wire (List.length commands) Bytes.empty
+                )
+                |> Task.mapError notOpen
+        case greeting of
+            Nothing ->
+                Task.fail (NotOpen "the server did not answer within 5 seconds")
+
+            Just ( bytes, rest ) ->
+                case List.filterMap refusal (Reply.all bytes) of
+                    why :: _ ->
+                        Task.fail (NotOpen why)
+
+                    [] ->
+                        use wire rest
+
+
+notOpen : Trouble -> Trouble
+notOpen trouble =
+    case trouble of
+        Cut why ->
+            NotOpen why
+
+        NotOpen _ ->
+            trouble
+
+
+refusal : Reply -> Maybe String
+refusal reply =
+    case reply of
+        Refusal why ->
+            Just why
+
+        _ ->
+            Nothing
+
+
+{-| So many values, and what came behind them.
+-}
+values : Tcp.Connection -> Int -> Bytes -> Task Trouble ( Bytes, Bytes )
+values wire count before =
+    case Reply.scan before 0 count of
+        Upto end 0 ->
+            Task.succeed ( Bytes.slice 0 end before, Bytes.slice end (Bytes.width before) before )
+
+        Broken why ->
+            Task.fail (Cut why)
+
+        _ ->
+            do
+                piece <- Tcp.input wire |> Stream.mapError (Stream.errorToString >> Cut) |> Stream.first
+                case piece of
+                    Just more ->
+                        values wire count (Bytes.append before more)
+
+                    Nothing ->
+                        Task.fail (Cut "the server closed the connection")
+
+
+
+-- CHANNELS
+
+
+{-| What is sent to a channel, over a connection of its own.
+-}
+subscribe : Settings -> String -> Stream Trouble Reply
+subscribe settings channel =
+    Stream.bracket (Channel.new 1000)
+        (\_ -> Task.succeed ())
+        (\news ->
+            Stream.merge
+                [ Stream.poll (Channel.receive news |> Task.map Just)
+                , Stream.fromTask (connected settings (hear channel news))
+                ]
+        )
+
+
+hear : String -> Channel.Channel Reply -> Tcp.Connection -> Bytes -> Task Trouble a
+hear channel news wire rest =
+    do
+        send wire [ Reply.command [ Bytes.fromString "subscribe", Bytes.fromString channel ] ]
+        heard news wire rest
+
+
+heard : Channel.Channel Reply -> Tcp.Connection -> Bytes -> Task Trouble a
+heard news wire before =
+    do
+        ( bytes, rest ) <- values wire 1 before
+        kept <-
+            Reply.all bytes
+                |> List.map
+                    (\reply ->
+                        case reply of
+                            Items [ Text kind, _, message ] ->
+                                if kind == Bytes.fromString "message" then
+                                    Channel.trySend message news
+
+                                else
+                                    Task.succeed True
+
+                            Refusal why ->
+                                Task.fail (NotOpen why)
+
+                            _ ->
+                                Task.succeed True
+                    )
+                |> Task.sequence
+        if List.all identity kept then
+            heard news wire rest
+
+        else
+            Task.fail (Cut "messages came much faster than they were taken")

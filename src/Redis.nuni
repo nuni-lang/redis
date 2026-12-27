@@ -1,0 +1,325 @@
+module Redis exposing
+    ( Config, config, Database, withDatabase
+    , get, set, setFor, delete, increment
+    , command, transaction
+    , listen, publish
+    , Error(..), errorToString
+    )
+
+{-| [Redis](https://redis.io), and [Valkey](https://valkey.io), which speaks the same.
+
+    import Redis exposing (Database)
+
+    type alias User =
+        { name : String, visits : Int }
+
+    main : Task String ()
+    main =
+        do
+            config <- Redis.config "redis://localhost" |> Task.fromResult
+            Redis.withDatabase config Redis.errorToString <|
+                \database ->
+                    do
+                        user <- load database |> Task.mapError Redis.errorToString
+                        Console.print (Maybe.map .name user |> Maybe.withDefault "nobody")
+
+    load : Database -> Task Redis.Error (Maybe User)
+    load =
+        Redis.get "user:1"
+
+
+# Databases
+
+@docs Config, config, Database, withDatabase
+
+
+# Values
+
+A value is any type that can be written and read. Texts, numbers and `Bytes` are themselves, so other programs can use them, and `True` is `1`. All else, such
+as lists and records, is JSON.
+
+@docs get, set, setFor, delete, increment
+
+
+# Any command
+
+@docs command, transaction
+
+
+# Messages
+
+@docs listen, publish
+
+
+# Errors
+
+@docs Error, errorToString
+
+-}
+
+import Bytes exposing (Bytes)
+import Codec exposing (Decode, Encode)
+import Duration exposing (Duration)
+import Redis.Line as Line exposing (Line, Trouble(..))
+import Redis.Reply as Reply exposing (Reply(..))
+import Redis.Settings as Settings exposing (Settings)
+import Stream exposing (Stream)
+import Task exposing (Task)
+
+
+
+-- DATABASES
+
+
+{-| Where a database is.
+-}
+type Config
+    = Config Settings
+
+
+{-| Read the address of a database, as most services give it.
+
+    Redis.config "redis://:secret@db.example.com:6379/2"
+
+Without a number at the end it is database 0. With `rediss://` all is encrypted, and the server's certificate has to be one that the system trusts, for that
+host; with `redis://` nothing is, so that is for a network of your own.
+
+-}
+config : String -> Result String Config
+config address =
+    Settings.fromString address |> Result.map Config
+
+
+{-| An open database. All tasks may use it at once, on all cores.
+
+They share one connection, which is how Redis does the most: commands go to it as they come, without waiting for the answers to others. So a command that
+makes the server wait, such as `blpop`, would have all others wait, and is not for this.
+
+-}
+type Database
+    = Database Settings Line
+
+
+{-| Connect to a database, and close the connection at the end, whatever happens. If it breaks, the next command makes another one.
+-}
+withDatabase : Config -> (Error -> x) -> (Database -> Task x a) -> Task x a
+withDatabase (Config settings) failure use =
+    Line.open (errorOf >> failure) settings (\line -> use (Database settings line))
+
+
+
+-- ERRORS
+
+
+{-| - `Refused` is what the server said of a command.
+  - `Mismatch` is an answer or a value that is not what the type says.
+  - `NotConnected` says that there is no connection, and why. Nothing was done.
+  - `Lost` is a connection that ended before the answer came: nobody knows whether the command took effect.
+
+-}
+type Error
+    = Refused String
+    | Mismatch String
+    | NotConnected String
+    | Lost String
+
+
+{-| An error in words. They may have a part of a value in them, so they are for a log and not for a visitor.
+-}
+errorToString : Error -> String
+errorToString error =
+    case error of
+        Refused reason ->
+            reason
+
+        Mismatch reason ->
+            reason
+
+        NotConnected reason ->
+            "cannot connect to Redis: " ++ reason
+
+        Lost reason ->
+            "the connection to Redis was lost: " ++ reason
+
+
+errorOf : Trouble -> Error
+errorOf trouble =
+    case trouble of
+        NotOpen reason ->
+            NotConnected reason
+
+        Cut reason ->
+            Lost reason
+
+
+
+-- VALUES
+
+
+{-| The value of a key, if it has one.
+-}
+get : Decode a => String -> Database -> Task Error (Maybe a)
+get key =
+    run [ text "get", text key ]
+
+
+{-| Give a key a value. It stays until another one takes its place or it is deleted.
+-}
+set : Encode a => String -> a -> Database -> Task Error ()
+set key value database =
+    done [ text "set", text key, Reply.encode value ] database
+
+
+{-| The same for some time, after which the key is gone: for sessions and for what is only kept to be faster.
+
+    Redis.setFor (Duration.minutes 5) "weather" weather database
+
+-}
+setFor : Encode a => Duration -> String -> a -> Database -> Task Error ()
+setFor time key value database =
+    done [ text "set", text key, Reply.encode value, text "px", text (String.fromInt (Duration.inWholeMilliseconds time)) ] database
+
+
+{-| Delete a key, and say whether it was there.
+-}
+delete : String -> Database -> Task Error Bool
+delete key =
+    run [ text "del", text key ]
+
+
+{-| Add to a number, and give the new one. A key without a value counts as 0. Of several that do this at once, each gets a number of its own.
+-}
+increment : Int -> String -> Database -> Task Error Int
+increment by key =
+    run [ text "incrby", text key, text (String.fromInt by) ]
+
+
+text : String -> Bytes
+text =
+    Bytes.fromString
+
+
+run : Decode a => List Bytes -> Database -> Task Error a
+run words (Database _ line) =
+    do
+        replies <- Line.ask [ words ] line |> Task.mapError errorOf
+        read (List.head replies |> Maybe.withDefault Nil) |> Task.fromResult
+
+
+done : List Bytes -> Database -> Task Error ()
+done words (Database _ line) =
+    do
+        replies <- Line.ask [ words ] line |> Task.mapError errorOf
+        case replies of
+            (Refusal reason) :: _ ->
+                Task.fail (Refused reason)
+
+            _ ->
+                Task.succeed ()
+
+
+read : Decode a => Reply -> Result Error a
+read reply =
+    case reply of
+        Refusal reason ->
+            Err (Refused reason)
+
+        _ ->
+            Reply.decode reply |> Result.mapError (Codec.problemToString >> Mismatch)
+
+
+
+-- ANY COMMAND
+
+
+{-| Run any [command](https://redis.io/commands), and read its answer as the type that the function says it gives.
+
+    push : String -> Database -> Task Redis.Error Int
+    push job =
+        Redis.command [ "rpush", "jobs", job ]
+
+    settings : Database -> Task Redis.Error (Dict String String)
+    settings =
+        Redis.command [ "hgetall", "settings" ]
+
+A map is a `Dict` or a record, a list is a `List` or a tuple, and nothing is `Nothing`. Each word is one value for the server whatever is in it, so nobody can
+put a command into another one.
+
+-}
+command : Decode a => List String -> Database -> Task Error a
+command words =
+    run (List.map text words)
+
+
+{-| Several commands with nothing of others in between. The answers are a list or a tuple.
+
+    move : String -> Database -> Task Redis.Error ( Int, Int )
+    move id =
+        Redis.transaction [ [ "srem", "waiting", id ], [ "sadd", "active", id ] ]
+
+If the server does not know one of them, none is run. One that fails while they run, as for a value of another kind, does not undo the others: the transaction
+fails with `Refused`, and the others took effect. What has to look at a value before it changes one is a script, with `eval`.
+
+-}
+transaction : Decode a => List (List String) -> Database -> Task Error a
+transaction commands (Database _ line) =
+    do
+        replies <- Line.ask ([ [ text "multi" ] ] ++ List.map (List.map text) commands ++ [ [ text "exec" ] ]) line |> Task.mapError errorOf
+        let
+            refused =
+                List.filterMap
+                    (\reply ->
+                        case reply of
+                            Refusal reason ->
+                                Just reason
+
+                            _ ->
+                                Nothing
+                    )
+
+            last =
+                List.last replies |> Maybe.withDefault Nil
+
+            within =
+                case last of
+                    Items results ->
+                        results
+
+                    _ ->
+                        []
+        case refused replies ++ refused within of
+            reason :: _ ->
+                Task.fail (Refused reason)
+
+            [] ->
+                read last |> Task.fromResult
+
+
+
+-- MESSAGES
+
+
+{-| What is sent to a channel from now on, by any program that uses the server. The stream goes on until it is closed or fails.
+
+    follow : Database -> Task Redis.Error ()
+    follow database =
+        Redis.listen "orders" database
+            |> Stream.forEach (\id -> Console.print ("a new order: " ++ id))
+
+The server keeps nothing for those who do not listen: what was sent before the stream began, or while the connection was broken, is lost. In that case it fails
+with `Lost`, and so it does if messages come much faster than they are taken. Each stream has a connection of its own. What must not be lost belongs into a
+stream of Redis, with `xadd` and `xread`.
+
+-}
+listen : Decode a => String -> Database -> Stream Error a
+listen channel (Database settings _) =
+    Line.subscribe settings channel
+        |> Stream.mapError errorOf
+        |> Stream.mapTask 1 (read >> Task.fromResult)
+
+
+{-| Send something to a channel, and say how many get it.
+-}
+publish : Encode a => String -> a -> Database -> Task Error Int
+publish channel message database =
+    run [ text "publish", text channel, Reply.encode message ] database

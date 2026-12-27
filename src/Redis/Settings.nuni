@@ -1,0 +1,70 @@
+module Redis.Settings exposing (Settings, fromString)
+
+{-| Where a server is and how to get in, from its address.
+-}
+
+import Url exposing (Url)
+
+
+{-| The password is in a function, so that `Debug.toString` does not show it.
+-}
+type alias Settings =
+    { host : String
+    , port : Int
+    , secure : Bool
+    , user : String
+    , password : () -> String
+    , database : Int
+    }
+
+
+fromString : String -> Result String Settings
+fromString text =
+    case Url.fromString text of
+        Nothing ->
+            Err "the address cannot be read: it is like redis://user:password@host:6379/0"
+
+        Just url ->
+            case Url.scheme url of
+                "redis" ->
+                    fromUrl False url
+
+                "rediss" ->
+                    fromUrl True url
+
+                _ ->
+                    Err "an address of Redis begins with redis://, or with rediss:// for TLS"
+
+
+fromUrl : Bool -> Url -> Result String Settings
+fromUrl secure url =
+    let
+        login =
+            Url.user url |> Maybe.withDefault { name = "", password = "" }
+
+        secret =
+            login.password
+
+        number =
+            Url.path url |> String.dropLeft 1
+    in
+    do
+        database <-
+            if number == "" then
+                Ok 0
+
+            else
+                String.toInt number |> Result.fromMaybe ("a database of Redis is a number, and not " ++ number)
+        case Url.query url of
+            [] ->
+                Ok
+                    { host = Url.host url |> String.replace "[" "" |> String.replace "]" ""
+                    , port = Url.port url |> Maybe.withDefault 6379
+                    , secure = secure
+                    , user = login.name
+                    , password = \_ -> secret
+                    , database = database
+                    }
+
+            ( name, _ ) :: _ ->
+                Err ("the address has a setting that is not known here: " ++ name)

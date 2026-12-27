@@ -1,0 +1,99 @@
+module PartsTest exposing (addresses, answers)
+
+import Bytes
+import Dict
+import Expect
+import Redis.Reply as Reply exposing (Reply(..), Scan(..))
+import Redis.Settings as Settings
+import Test exposing (Test, describe, test)
+
+
+addresses : Test
+addresses =
+    let
+        is address expected =
+            test address <|
+                \_ ->
+                    Settings.fromString address
+                        |> Result.map (\{ host, port, secure, user, password, database } -> ( ( host, port, secure ), ( user, password () ), database ))
+                        |> Expect.equal expected
+    in
+    describe "addresses"
+        [ is "redis://localhost" (Ok ( ( "localhost", 6379, False ), ( "", "" ), 0 ))
+        , is "rediss://app:a%40b@db.example.com:7000/2" (Ok ( ( "db.example.com", 7000, True ), ( "app", "a@b" ), 2 ))
+        , is "redis://:secret@[::1]/" (Ok ( ( "::1", 6379, False ), ( "", "secret" ), 0 ))
+        , is "redis://localhost/shop" (Err "a database of Redis is a number, and not shop")
+        , is "http://localhost" (Err "an address of Redis begins with redis://, or with rediss:// for TLS")
+        , is "redis://localhost?db=1" (Err "the address has a setting that is not known here: db")
+        ]
+
+
+answers : Test
+answers =
+    let
+        -- `|` stands for the end of a line, and `@` for the `|` of the protocol.
+        bytes text =
+            Bytes.fromString (text |> String.replace "|" "\u{000D}\n" |> String.replace "@" "|")
+
+        reads name text expected =
+            test name <| \_ -> Reply.all (bytes text) |> Expect.equal expected
+
+        text_ =
+            Bytes.fromString >> Text
+
+        everything =
+            "+OK|:7|$4|a|b|$-1|*2|*1|:1|%1|+a|#t|_|,1.5|(123456789012345678901|~1|:2|=6|txt:hi|!3|bad|@1|+k|+v|:9|"
+    in
+    describe "answers"
+        [ reads "all kinds"
+            everything
+            [ text_ "OK"
+            , Whole 7
+            , text_ "a\u{000D}\nb"
+            , Nil
+            , Items [ Items [ Whole 1 ], Pairs [ ( text_ "a", Yes True ) ] ]
+            , Nil
+            , Real 1.5
+            , text_ "123456789012345678901"
+            , Items [ Whole 2 ]
+            , text_ "hi"
+            , Refusal "bad"
+            , Whole 9
+            ]
+        , test "however they are cut" <|
+            \_ ->
+                let
+                    whole =
+                        bytes everything
+
+                    size =
+                        Bytes.width whole
+
+                    -- The bytes come up to `cut` first.
+                    inTwo cut =
+                        case Reply.scan (Bytes.slice 0 cut whole) 0 12 of
+                            Upto from count ->
+                                Reply.scan whole from count
+
+                            broken ->
+                                broken
+                in
+                List.range 0 size |> List.filter (\cut -> inTwo cut /= Upto size 0) |> Expect.equal []
+        , test "what is none" <|
+            \_ -> Reply.scan (bytes "HTTP/1.1 400|") 0 1 |> Expect.equal (Broken "this is not a Redis server")
+        , test "a record" <|
+            \_ ->
+                Reply.decode (Pairs [ ( text_ "name", text_ "Ada" ), ( text_ "visits", text_ "3" ) ])
+                    |> Expect.equal (Ok { name = "Ada", visits = 3, note = nothing })
+        , test "a map of an older command" <|
+            \_ -> Reply.decode (Items [ text_ "a", Whole 1, text_ "b", Whole 2 ]) |> Expect.equal (Ok (Dict.fromList [ ( "a", 1 ), ( "b", 2 ) ]))
+        , test "a value is its text, or JSON" <|
+            \_ ->
+                [ Reply.encode "a b", Reply.encode 5, Reply.encode True, Reply.encode [ 1, 2 ], Reply.encode { a = Just "x" }, Reply.encode (Bytes.fromList [ 255 ]) ]
+                    |> Expect.equal [ bytes "a b", bytes "5", bytes "1", bytes "[1,2]", bytes "{\"a\":\"x\"}", Bytes.fromList [ 255 ] ]
+        ]
+
+
+nothing : Maybe Int
+nothing =
+    Nothing
