@@ -8,6 +8,8 @@ import Dict
 import Duration
 import Env
 import Expect exposing (Expectation)
+import Json
+import Path
 import Redis exposing (Database, Error(..))
 import Stream
 import Task exposing (Task)
@@ -34,6 +36,7 @@ server =
             in
             describe "with a server"
                 [ with "values" values
+                , with "a path that is no text" path
                 , with "time" expiry
                 , with "commands" commands
                 , with "mistakes" mistakes
@@ -57,6 +60,21 @@ server =
                 , task "a wrong password" (wrong "redis://nobody:no@127.0.0.1" address "cannot connect to Redis: WRONGPASS invalid username-password pair or user is disabled.")
                 , task "no server" (wrong "redis://127.0.0.1:1" "redis://127.0.0.1:1" "cannot connect to Redis: the connection was refused")
                 ]
+
+
+path : Database -> Task Error Expectation
+path database =
+    let
+        notText =
+            Json.decode "[255]" |> Result.withDefault (Path.from "")
+    in
+    do
+        Redis.set "v:path" notText database
+        Redis.set "v:other" (Path.from "[255]") database
+        found <- Redis.get "v:path" database
+        other <- Redis.get "v:other" database
+        bytes <- Redis.get "v:path" database
+        Task.succeed (Expect.equal ( Just notText, Just (Path.from "[255]"), Just (Bytes.fromList [ 255 ]) ) ( found, other, bytes ))
 
 
 values : Database -> Task Error Expectation

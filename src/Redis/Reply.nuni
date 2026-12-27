@@ -357,6 +357,9 @@ instance Writer Plain where
     writeBytes =
         bytes_
 
+    writeRawString =
+        bytes_
+
     startList _ _ =
         More
 
