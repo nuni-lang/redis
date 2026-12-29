@@ -76,22 +76,10 @@ scan bytes from count =
                         end + 2
                 in
                 case kindAt from bytes of
-                    '$' ->
+                    '$' | '=' | '!' ->
                         behind bytes from count after (sizeAt from end bytes)
 
-                    '=' ->
-                        behind bytes from count after (sizeAt from end bytes)
-
-                    '!' ->
-                        behind bytes from count after (sizeAt from end bytes)
-
-                    '*' ->
-                        within bytes count after 1 (sizeAt from end bytes)
-
-                    '~' ->
-                        within bytes count after 1 (sizeAt from end bytes)
-
-                    '>' ->
+                    '*' | '~' | '>' ->
                         within bytes count after 1 (sizeAt from end bytes)
 
                     '%' ->
