@@ -1,0 +1,31 @@
+# Tests this package with the nuni of its master, as this may use what is not released yet.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest that is supported, the newest, and Valkey.
+        server: ["redis:6-alpine", "redis:alpine", "valkey/valkey:alpine"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      REDIS_TEST_URL: redis://127.0.0.1:6379/3
+    services:
+      redis:
+        image: ${{ matrix.server }}
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@v7
+        with: { path: redis }
+      - uses: nuni-lang/nuni/.github/actions/package@master
+        with: { name: redis }

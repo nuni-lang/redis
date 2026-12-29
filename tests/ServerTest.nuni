@@ -151,14 +151,14 @@ mistakes database =
     in
     do
         Redis.set "m:text" "abc" database
-        unknown <- said (Redis.command [ "nosuch" ] database)
+        unknown <- said (Redis.command [ "nosuch" ] database) |> Task.map isUnknown
         kind <- said (Redis.command [ "llen", "m:text" ] database)
         mismatch <- said (Redis.get "m:text" database |> Task.map (Maybe.withDefault 0))
         null <- said (Redis.command [ "get", "m:none" ] database)
         fine <- said (Redis.command [ "strlen", "m:text" ] database)
         Task.succeed
             (Expect.equal
-                [ "unknown command 'nosuch' (ERR)"
+                [ "unknown"
                 , "Operation against a key holding the wrong kind of value (WRONGTYPE)"
                 , "expected a whole number, but this is a text"
                 , "expected a whole number, but this is nothing"
@@ -166,6 +166,17 @@ mistakes database =
                 ]
                 [ unknown, kind, mismatch, null, fine ]
             )
+
+
+{-| Each version quotes it in its own way, and some say more after it.
+-}
+isUnknown : String -> String
+isUnknown text =
+    if String.startsWith "unknown command" text && String.contains "nosuch" text && String.endsWith "(ERR)" text then
+        "unknown"
+
+    else
+        text
 
 
 transactions : Database -> Task Error Expectation
@@ -179,12 +190,12 @@ transactions database =
         Redis.set "x:text" "abc" database
         _ <- Redis.delete "x:n" database
         ( n, text ) <- Redis.transaction [ [ "incr", "x:n" ], [ "get", "x:text" ] ] database
-        unknown <- refused [ [ "incr", "x:n" ], [ "nosuch" ] ]
+        unknown <- refused [ [ "incr", "x:n" ], [ "nosuch" ] ] |> Task.map (Result.mapError (Redis.errorToString >> isUnknown))
         failing <- refused [ [ "incr", "x:text" ], [ "incr", "x:n" ] ]
         after <- Redis.get "x:n" database
         Task.succeed
             (Expect.equal
-                ( ( 1, "abc" ), ( Err (Refused { code = "ERR", reason = "unknown command 'nosuch'" }), Err (Incomplete { code = "ERR", reason = "value is not an integer or out of range" }) ), Just 2 )
+                ( ( 1, "abc" ), ( Err "unknown", Err (Incomplete { code = "ERR", reason = "value is not an integer or out of range" }) ), Just 2 )
                 ( ( n, text ), ( unknown, failing ), after )
             )
 
